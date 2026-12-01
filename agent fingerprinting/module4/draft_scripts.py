@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Drafting run: send the frozen v1.1 drafting prompts to a model and save every reply unedited.
 
+Providers: gemini (Gemini API), anthropic (Claude API, Messages), openai (OpenAI API, Responses).
+
 Rules implemented (Chat #8 decisions S5 to S7):
   S5  every (model, task) is drafted twice in separate, independent calls. Draft 1 is the study
       script; draft 2 only measures within-model variance.
   S6  provider defaults (no system prompt, no tools, no web search), with ONE exception decided
-      in Chat #8: the thinking level is set to "medium" for every vendor (Claude and OpenAI already
-      default to medium; Gemini 3.5 Flash-Lite defaults to minimal and is raised to match).
+      in Chat #8: the thinking level is set to "medium" for every vendor (Claude Haiku 5.5 and
+      GPT-6 Luna already default to medium; Gemini 3.5 Flash-Lite defaults to minimal and is raised
+      to match). The Claude API also requires max_tokens; it is set to ANTHROPIC_MAX_TOKENS (a hard
+      cap on thinking plus reply, far above what a script needs) and recorded in the settings.
   S7  extraction: the single Python code block in the reply, or the whole reply if it is pure
       Python. A draft passes when a script was extracted, it compiles, every module it imports
       exists in this environment, and it imports boto3 (agent and script both use boto3).
@@ -22,6 +26,7 @@ Usage (WSL bash, venv active):
   python draft_scripts.py --list-models             # read-only: lists models the key can use
   python draft_scripts.py --tasks T01 --drafts 1    # one call, smoke test
   python draft_scripts.py                           # full run (13 tasks x 2 drafts)
+  python draft_scripts.py --provider anthropic      # same, for Claude Haiku 5.5 (likewise: openai)
 Re-running is safe: finished drafts are skipped.
 Exit codes: 0 finished, 1 stopped (nothing unsafe happened; re-run continues where it stopped).
 """
@@ -43,7 +48,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-SCRIPT_VERSION = "1.1"
+SCRIPT_VERSION = "1.2"
 HERE = Path(__file__).resolve().parent
 DEFAULT_PROMPTS = HERE / "drafting_prompts_v1.1"
 DEFAULT_OUT = Path.home() / "idp" / "drafts_out"
@@ -56,7 +61,8 @@ RATE_LIMIT_WAIT = 65              # seconds to wait after HTTP 429
 MAX_RATE_LIMIT_RETRIES = 3
 SERVER_ERROR_WAIT = 15
 MAX_SERVER_RETRIES = 2
-HTTP_TIMEOUT = 300
+HTTP_TIMEOUT = 600
+ANTHROPIC_MAX_TOKENS = 32000      # required by the Claude API; counts thinking plus reply
 
 AWS_REGION_RE = re.compile(r"\b(?:us|eu|ap|sa|ca|me|af|il|mx)-(?:north|south|east|west|central|northeast|southeast|northwest|southwest)-\d\b")
 
@@ -254,10 +260,14 @@ def default_http(method, url, headers, body):
 
 # --------------------------------------------------------------------------- providers
 
-class GeminiProvider:
-    name = "gemini"
-    key_env = "GEMINI_API_KEY"
-    base = "https://generativelanguage.googleapis.com/v1beta"
+class Provider:
+    """Shared HTTP handling. Subclasses set the endpoint details and parse their own responses."""
+    name = None
+    key_env = None
+    min_interval = MIN_SECONDS_BETWEEN_CALLS
+    effort_levels = ()          # values allowed for --thinking-level (besides 'default')
+    extra_settings = {}         # fixed request settings recorded with every draft
+    normal_finish = ()          # finish reasons that mean the reply ended normally
 
     def __init__(self, key, http=default_http, sleep=time.sleep):
         self.key = key
@@ -266,13 +276,13 @@ class GeminiProvider:
         self._last_call = 0.0
 
     def _headers(self):
-        return {"x-goog-api-key": self.key, "Content-Type": "application/json"}
+        raise NotImplementedError
 
     def _call(self, method, url, body=None):
         """One logical call with polite pacing and limited retries for 429/5xx/network errors."""
         rate_retries = server_retries = 0
         while True:
-            wait = MIN_SECONDS_BETWEEN_CALLS - (time.monotonic() - self._last_call)
+            wait = self.min_interval - (time.monotonic() - self._last_call)
             if wait > 0:
                 self.sleep(wait)
             self._last_call = time.monotonic()
@@ -303,6 +313,21 @@ class GeminiProvider:
                 raise Stop(f"HTTP {status}: {scrub(str(payload)[:500], self.key)}")
             return payload
 
+
+class GeminiProvider(Provider):
+    name = "gemini"
+    key_env = "GEMINI_API_KEY"
+    base = "https://generativelanguage.googleapis.com/v1beta"
+    effort_levels = ("minimal", "low", "medium", "high")
+    normal_finish = ("STOP",)
+
+    def _headers(self):
+        return {"x-goog-api-key": self.key, "Content-Type": "application/json"}
+
+    def list_model_names(self):
+        return [f"{m.get('name')}  ({m.get('displayName')})" for m in self.list_models()
+                if "generateContent" in m.get("supportedGenerationMethods", [])]
+
     def list_models(self):
         models, token = [], None
         while True:
@@ -324,8 +349,6 @@ class GeminiProvider:
             raise Stop(f"Model {model_id} does not support generateContent.")
         return {k: info.get(k) for k in ("name", "baseModelId", "version", "displayName",
                                          "inputTokenLimit", "outputTokenLimit", "thinking")}
-
-    THINKING_LEVELS = ("minimal", "low", "medium", "high")
 
     @staticmethod
     def request_body(prompt_text, thinking_level=None):
@@ -366,8 +389,139 @@ class GeminiProvider:
         }
 
 
-PROVIDERS = {"gemini": GeminiProvider}
-DEFAULT_MODELS = {"gemini": "gemini-3.5-flash-lite"}
+class AnthropicProvider(Provider):
+    """Claude API, Messages endpoint. Thinking is adaptive (on by default) and steered by effort
+    (output_config.effort). Thinking blocks are not part of the reply text."""
+    name = "anthropic"
+    key_env = "ANTHROPIC_API_KEY"
+    base = "https://api.anthropic.com/v1"
+    api_version = "2023-06-01"
+    min_interval = 1.0
+    effort_levels = ("low", "medium", "high")
+    extra_settings = {"max_tokens": ANTHROPIC_MAX_TOKENS}
+    normal_finish = ("end_turn",)
+
+    def _headers(self):
+        return {"x-api-key": self.key, "anthropic-version": self.api_version,
+                "content-type": "application/json"}
+
+    def list_models(self):
+        models, after = [], None
+        while True:
+            url = f"{self.base}/models?limit=1000" + (f"&after_id={after}" if after else "")
+            payload = self._call("GET", url)
+            models.extend(payload.get("data", []))
+            if not payload.get("has_more"):
+                return models
+            after = payload.get("last_id")
+
+    def list_model_names(self):
+        return [f"{m.get('id')}  ({m.get('display_name')})" for m in self.list_models()]
+
+    def check_model(self, model_id):
+        by_id = {m.get("id"): m for m in self.list_models()}
+        info = by_id.get(model_id)
+        if info is None:
+            raise Stop(f"Model {model_id} is not offered to this key. Available: {sorted(by_id)[:15]}")
+        return {"name": info.get("id"), "display_name": info.get("display_name"),
+                "created_at": info.get("created_at")}
+
+    @staticmethod
+    def request_body(model_id, prompt_text, thinking_level=None):
+        # S6: one user message; no system prompt, no tools. max_tokens is required by the API.
+        body = {"model": model_id, "max_tokens": ANTHROPIC_MAX_TOKENS,
+                "messages": [{"role": "user", "content": prompt_text}]}
+        if thinking_level is not None:
+            body["output_config"] = {"effort": thinking_level}
+        return body
+
+    def generate(self, model_id, prompt_text, thinking_level=None):
+        body = self.request_body(model_id, prompt_text, thinking_level)
+        payload = self._call("POST", f"{self.base}/messages", body)
+        blocks = payload.get("content") or []
+        texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+        usage = payload.get("usage") or {}
+        inp, out = usage.get("input_tokens"), usage.get("output_tokens")
+        return {
+            "raw": payload,
+            "request_body_sha256": sha256_bytes(json.dumps(body, sort_keys=True).encode("utf-8")),
+            "text": "".join(texts) if texts else None,
+            "finish_reason": payload.get("stop_reason"),
+            "response_id": payload.get("id"),
+            "model_version": payload.get("model"),
+            "prompt_feedback": None,
+            "usage": {
+                "input_tokens": inp,
+                "output_tokens": out,          # includes thinking tokens
+                "thinking_tokens": None,       # not reported separately by this API
+                "total_tokens": (inp or 0) + (out or 0) if (inp is not None or out is not None) else None,
+            },
+        }
+
+
+class OpenAIProvider(Provider):
+    """OpenAI API, Responses endpoint. Reasoning items are not part of the reply text."""
+    name = "openai"
+    key_env = "OPENAI_API_KEY"
+    base = "https://api.openai.com/v1"
+    min_interval = 1.0
+    effort_levels = ("low", "medium", "high")
+    normal_finish = ("completed",)
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
+
+    def list_models(self):
+        return self._call("GET", f"{self.base}/models").get("data", [])
+
+    def list_model_names(self):
+        return sorted(m.get("id") for m in self.list_models())
+
+    def check_model(self, model_id):
+        by_id = {m.get("id"): m for m in self.list_models()}
+        info = by_id.get(model_id)
+        if info is None:
+            close = sorted(n for n in by_id if n and model_id.split("-")[0] in n)
+            raise Stop(f"Model {model_id} is not offered to this key. Similar names: {close[:15]}")
+        return {"name": info.get("id"), "owned_by": info.get("owned_by"), "created": info.get("created")}
+
+    @staticmethod
+    def request_body(model_id, prompt_text, thinking_level=None):
+        # S6: one user message; no instructions, no tools.
+        body = {"model": model_id, "input": [{"role": "user", "content": prompt_text}]}
+        if thinking_level is not None:
+            body["reasoning"] = {"effort": thinking_level}
+        return body
+
+    def generate(self, model_id, prompt_text, thinking_level=None):
+        body = self.request_body(model_id, prompt_text, thinking_level)
+        payload = self._call("POST", f"{self.base}/responses", body)
+        texts = []
+        for item in payload.get("output") or []:
+            if item.get("type") == "message":
+                texts += [c.get("text", "") for c in item.get("content") or [] if c.get("type") == "output_text"]
+        status = payload.get("status")
+        incomplete = (payload.get("incomplete_details") or {}).get("reason")
+        usage = payload.get("usage") or {}
+        return {
+            "raw": payload,
+            "request_body_sha256": sha256_bytes(json.dumps(body, sort_keys=True).encode("utf-8")),
+            "text": "".join(texts) if texts else None,
+            "finish_reason": f"{status}:{incomplete}" if incomplete else status,
+            "response_id": payload.get("id"),
+            "model_version": payload.get("model"),
+            "prompt_feedback": None,
+            "usage": {
+                "input_tokens": usage.get("input_tokens"),
+                "output_tokens": usage.get("output_tokens"),     # includes reasoning tokens
+                "thinking_tokens": (usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+                "total_tokens": usage.get("total_tokens"),
+            },
+        }
+
+
+PROVIDERS = {"gemini": GeminiProvider, "anthropic": AnthropicProvider, "openai": OpenAIProvider}
+DEFAULT_MODELS = {"gemini": "gemini-3.5-flash-lite", "anthropic": "claude-haiku-5-5", "openai": "gpt-6-luna"}
 
 
 # --------------------------------------------------------------------------- run
@@ -482,8 +636,13 @@ def main(argv=None, http=default_http, sleep=time.sleep):
         print(f"Prompts: {len(prompts)} file(s) match SHA256SUMS.")
         key, source = load_key(provider_cls.key_env, args.keys_file)
         print(f"API key: found ({provider_cls.key_env} from {source}; not shown).")
-        settings = {"thinking_level": None if args.thinking_level == "default" else args.thinking_level}
-        print(f"Settings: thinking level {args.thinking_level}; no system prompt, tools or other settings.")
+        level = None if args.thinking_level == "default" else args.thinking_level
+        if level is not None and level not in provider_cls.effort_levels:
+            raise Stop(f"Thinking level {level!r} is not valid for {args.provider}. "
+                       f"Allowed: {list(provider_cls.effort_levels)} or 'default'.")
+        settings = {"thinking_level": level, **provider_cls.extra_settings}
+        extras = "".join(f", {k} {v}" for k, v in provider_cls.extra_settings.items())
+        print(f"Settings: thinking level {args.thinking_level}{extras}; no system prompt, tools or other settings.")
         plan = [(t, d) for d in drafts for t in tasks]   # all draft-1 calls first
         out_dir = args.out / args.provider / model_id
         if args.dry_run:
@@ -493,13 +652,13 @@ def main(argv=None, http=default_http, sleep=time.sleep):
             return 0
         provider = provider_cls(key, http=http, sleep=sleep)
         if args.list_models:
-            for m in provider.list_models():
-                if "generateContent" in m.get("supportedGenerationMethods", []):
-                    print(f"  {m.get('name')}  ({m.get('displayName')})")
+            for name in provider.list_model_names():
+                print(f"  {name}")
             return 0
 
         model_info = provider.check_model(model_id)
-        print(f"Model: {model_info['name']} version {model_info.get('version')} is available.")
+        version = f" version {model_info['version']}" if model_info.get("version") else ""
+        print(f"Model: {model_info['name']}{version} is available.")
         out_dir.mkdir(parents=True, exist_ok=True)
         run_id = str(uuid.uuid4())
         run_info = {
@@ -507,7 +666,7 @@ def main(argv=None, http=default_http, sleep=time.sleep):
             "provider": args.provider, "model": model_info, "tasks": tasks, "drafts": drafts,
             "python": sys.version.split()[0], "platform": platform.platform(),
             "settings": settings,
-            "notes": "no system prompt; no tools; no settings other than the thinking level",
+            "notes": "no system prompt; no tools; no settings other than those listed in settings",
         }
         write_json(out_dir / f"run_{run_info['started_at'].replace(':', '')}.json", run_info, key)
 
@@ -546,7 +705,8 @@ def print_summary(rows, out_dir):
             if not a.get("passed"):
                 print(f"      attempt {a['attempt']} did not pass: {'; '.join(a.get('reasons', []))}")
         finishes = [a["finish_reason"] for a in m["attempts"]]
-        if any(f != "STOP" for f in finishes):
+        normal = PROVIDERS[m["provider"]].normal_finish
+        if any(f not in normal for f in finishes):
             print(f"      note: finish reason(s) {finishes}")
     print(f"\nStatus counts: {counts}")
     print(f"Tokens: input {totals['input_tokens']}, output {totals['output_tokens']}, thinking {totals['thinking_tokens']}"
