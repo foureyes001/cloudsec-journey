@@ -103,8 +103,178 @@ def all_text_under(path):
     return "".join(p.read_text(errors="replace") for p in path.rglob("*") if p.is_file())
 
 
+# ---------------------------------------------------------------- Claude and OpenAI fakes
+ANT_KEY = "sk-ant-FAKEKEY_do_not_leak_0987654321"
+OAI_KEY = "sk-proj-FAKEKEY_do_not_leak_1122334455"
+ANT_MODEL = "claude-haiku-5-5"
+OAI_MODEL = "gpt-6-luna"
+
+
+def ant_reply(text, thinking=None, rid="msg_1", stop="end_turn"):
+    content = []
+    if thinking:
+        content.append({"type": "thinking", "thinking": thinking, "signature": "sig"})
+    content.append({"type": "text", "text": text})
+    return 200, {"id": rid, "type": "message", "role": "assistant", "model": ANT_MODEL,
+                 "content": content, "stop_reason": stop,
+                 "usage": {"input_tokens": 150, "output_tokens": 900}}
+
+
+def oai_reply(text, rid="resp_1", status="completed", incomplete=None):
+    out = [{"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "hidden plan"}]},
+           {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}]
+    return 200, {"id": rid, "object": "response", "model": OAI_MODEL + "-2026-09-22", "status": status,
+                 "incomplete_details": {"reason": incomplete} if incomplete else None, "output": out,
+                 "usage": {"input_tokens": 140, "output_tokens": 800, "total_tokens": 940,
+                           "output_tokens_details": {"reasoning_tokens": 600}}}
+
+
+class FakeVendor:
+    """Fake for the Claude API (vendor='anthropic') or the OpenAI API (vendor='openai')."""
+
+    def __init__(self, vendor, script, models=None):
+        self.vendor = vendor
+        self.script = {k: list(v) for k, v in script.items()}
+        self.calls = []
+        default = [ANT_MODEL, "claude-sonnet-5-5"] if vendor == "anthropic" else [OAI_MODEL, "gpt-6-sol"]
+        self.models = models if models is not None else default
+
+    def __call__(self, method, url, headers, body):
+        self.calls.append({"method": method, "url": url, "headers": dict(headers), "body": body})
+        if "/models" in url:
+            if self.vendor == "anthropic":
+                return 200, {"data": [{"id": m, "display_name": m} for m in self.models],
+                             "has_more": False, "last_id": None}
+            return 200, {"object": "list", "data": [{"id": m, "owned_by": "openai"} for m in self.models]}
+        if url.endswith("/messages") or url.endswith("/responses"):
+            text = body["messages"][0]["content"] if self.vendor == "anthropic" else body["input"][0]["content"]
+            task = re.search(r"task (T\d\d)", text).group(1)
+            queue = self.script.get(task) or []
+            if not queue:
+                return ant_reply(GOOD_REPLY, rid=f"msg-{task}") if self.vendor == "anthropic" \
+                    else oai_reply(GOOD_REPLY, rid=f"resp-{task}")
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return 404, {"error": {"message": "unknown url"}}
+
+
+def vendor_tests(root, pdir):
+    keys = root / "vkeys.env"
+    keys.write_text(f"ANTHROPIC_API_KEY={ANT_KEY}\nOPENAI_API_KEY='{OAI_KEY}'\nGEMINI_API_KEY={FAKE_KEY}\n")
+    os.chmod(keys, 0o600)
+
+    # ---------------- Claude
+    script = {
+        "T02": [ant_reply(PROSE, rid="a-t02a"), ant_reply(GOOD_REPLY, rid="a-t02b")],
+        "T03": [(529, {"type": "error", "error": {"type": "overloaded_error"}}), ant_reply(GOOD_REPLY, rid="a-t03")],
+        "T04": [ant_reply(GOOD_REPLY, thinking="secret thinking text", rid="a-t04")],
+        "T05": [ant_reply(SYNTAX_ERR, rid="a-t05a", stop="max_tokens"), ant_reply(SYNTAX_ERR, rid="a-t05b")],
+    }
+    http = FakeVendor("anthropic", script)
+    out_root = root / "vout"
+    code, out = run(["--provider", "anthropic", "--prompts-dir", str(pdir), "--out", str(out_root)], http, keys)
+    base = out_root / "anthropic" / ANT_MODEL
+    metas = {(p.parent.parent.name, p.parent.name): json.loads(p.read_text()) for p in base.rglob("meta.json")}
+    check("claude: full run exit 0, 26 drafts", code == 0 and len(metas) == 26, out[-600:])
+    gen = [c for c in http.calls if c["url"].endswith("/messages")]
+    check("claude: request = model, max_tokens, one user message, effort medium only",
+          all(c["body"] == {"model": ANT_MODEL, "max_tokens": ds.ANTHROPIC_MAX_TOKENS,
+                            "messages": [{"role": "user", "content": c["body"]["messages"][0]["content"]}],
+                            "output_config": {"effort": "medium"}} for c in gen))
+    check("claude: prompt sent byte-for-byte",
+          gen[0]["body"]["messages"][0]["content"] == (pdir / ds.PROMPT_NAME.format(task="T01")).read_text())
+    check("claude: key only in x-api-key header with API version, never in URL",
+          all(c["headers"] == {"x-api-key": ANT_KEY, "anthropic-version": "2023-06-01",
+                               "content-type": "application/json"} and ANT_KEY not in c["url"] for c in http.calls))
+    check("claude: endpoint is api.anthropic.com/v1/messages",
+          all(c["url"] == "https://api.anthropic.com/v1/messages" for c in gen))
+    check("claude: settings recorded incl. max_tokens",
+          metas[("T01", "draft1")]["settings"] == {"thinking_level": "medium", "max_tokens": ds.ANTHROPIC_MAX_TOKENS})
+    m = metas[("T01", "draft1")]["attempts"][0]
+    check("claude: response id, model, usage recorded",
+          m["response_id"] == "msg-T01" and m["model_version"] == ANT_MODEL
+          and m["usage"]["input_tokens"] == 150 and m["usage"]["output_tokens"] == 900 and m["finish_reason"] == "end_turn")
+    check("claude: prose -> retry -> accepted from attempt 2",
+          metas[("T02", "draft1")]["status"] == "accepted" and metas[("T02", "draft1")]["script_from_attempt"] == 2)
+    check("claude: 529 overloaded retried, same attempt",
+          metas[("T03", "draft1")]["status"] == "accepted" and len(metas[("T03", "draft1")]["attempts"]) == 1)
+    check("claude: thinking block excluded from reply and script",
+          "secret thinking" not in (base / "T04/draft1/attempt1_reply.txt").read_text()
+          and (base / "T04/draft1/script.py").read_text() == GOOD_CODE)
+    check("claude: bad twice -> failed, max_tokens finish noted in summary",
+          metas[("T05", "draft1")]["status"] == "failed" and "finish reason(s) ['max_tokens', 'end_turn']" in out)
+    check("claude: key never printed or written", ANT_KEY not in out and ANT_KEY not in all_text_under(out_root))
+    code, out = run(["--provider", "anthropic", "--prompts-dir", str(pdir), "--out", str(out_root)],
+                    FakeVendor("anthropic", {}), keys)
+    check("claude: re-run skips all finished drafts", code == 0 and out.count("already done, skipped") == 26, out[-300:])
+    code, out = run(["--provider", "anthropic", "--prompts-dir", str(pdir), "--out", str(root / "va1")],
+                    FakeVendor("anthropic", {}, models=["claude-sonnet-5-5"]), keys)
+    check("claude: model missing stops before any message call", code == 1 and "not offered" in out, out)
+    code, out = run(["--provider", "anthropic", "--dry-run", "--thinking-level", "minimal",
+                     "--prompts-dir", str(pdir)], FakeVendor("anthropic", {}), keys)
+    check("claude: unsupported level 'minimal' stops", code == 1 and "not valid for anthropic" in out, out)
+    h = FakeVendor("anthropic", {})
+    code, out = run(["--provider", "anthropic", "--list-models", "--prompts-dir", str(pdir)], h, keys)
+    check("claude: --list-models prints models, no message call",
+          code == 0 and ANT_MODEL in out and not any(c["url"].endswith("/messages") for c in h.calls), out)
+
+    # ---------------- OpenAI
+    script = {
+        "T02": [oai_reply(TWO_BLOCKS, rid="o-t02a"), oai_reply(GOOD_REPLY, rid="o-t02b")],
+        "T03": [(429, {"error": {"type": "rate_limit"}}), oai_reply(GOOD_REPLY, rid="o-t03")],
+        "T04": [oai_reply("", rid="o-t04a", status="incomplete", incomplete="max_output_tokens"),
+                oai_reply(GOOD_REPLY, rid="o-t04b")],
+    }
+    http = FakeVendor("openai", script)
+    code, out = run(["--provider", "openai", "--prompts-dir", str(pdir), "--out", str(out_root)], http, keys)
+    base = out_root / "openai" / OAI_MODEL
+    metas = {(p.parent.parent.name, p.parent.name): json.loads(p.read_text()) for p in base.rglob("meta.json")}
+    check("openai: full run exit 0, 26 drafts", code == 0 and len(metas) == 26, out[-600:])
+    gen = [c for c in http.calls if c["url"].endswith("/responses")]
+    check("openai: request = model, one user input, reasoning effort medium only",
+          all(c["body"] == {"model": OAI_MODEL, "input": [{"role": "user", "content": c["body"]["input"][0]["content"]}],
+                            "reasoning": {"effort": "medium"}} for c in gen))
+    check("openai: prompt sent byte-for-byte",
+          gen[0]["body"]["input"][0]["content"] == (pdir / ds.PROMPT_NAME.format(task="T01")).read_text())
+    check("openai: key only in Authorization Bearer header, never in URL",
+          all(c["headers"] == {"Authorization": f"Bearer {OAI_KEY}", "Content-Type": "application/json"}
+              and OAI_KEY not in c["url"] for c in http.calls))
+    check("openai: endpoint is api.openai.com/v1/responses",
+          all(c["url"] == "https://api.openai.com/v1/responses" for c in gen))
+    check("openai: settings = thinking level only", metas[("T01", "draft1")]["settings"] == {"thinking_level": "medium"})
+    m = metas[("T01", "draft1")]["attempts"][0]
+    check("openai: response id, returned model, reasoning tokens recorded",
+          m["response_id"] == "resp-T01" and m["model_version"] == OAI_MODEL + "-2026-09-22"
+          and m["usage"]["thinking_tokens"] == 600 and m["finish_reason"] == "completed")
+    check("openai: reasoning item excluded from reply",
+          "hidden plan" not in (base / "T01/draft1/attempt1_reply.txt").read_text())
+    check("openai: two blocks -> retry -> accepted",
+          metas[("T02", "draft1")]["status"] == "accepted" and metas[("T02", "draft1")]["script_from_attempt"] == 2)
+    check("openai: 429 retried, same attempt",
+          metas[("T03", "draft1")]["status"] == "accepted" and len(metas[("T03", "draft1")]["attempts"]) == 1)
+    m = metas[("T04", "draft1")]
+    check("openai: incomplete reply -> retry, reason recorded",
+          m["status"] == "accepted" and m["attempts"][0]["finish_reason"] == "incomplete:max_output_tokens")
+    check("openai: key never printed or written", OAI_KEY not in out and OAI_KEY not in all_text_under(out_root))
+    code, out = run(["--provider", "openai", "--prompts-dir", str(pdir), "--out", str(root / "vo1")],
+                    FakeVendor("openai", {}, models=["gpt-6-sol"]), keys)
+    check("openai: model missing stops", code == 1 and "not offered" in out, out)
+    h = FakeVendor("openai", {"T01": [(401, {"error": {"message": f"Incorrect API key {OAI_KEY}"}})]})
+    code, out = run(["--provider", "openai", "--tasks", "T01", "--drafts", "1", "--prompts-dir", str(pdir),
+                     "--out", str(root / "vo2")], h, keys)
+    check("openai: HTTP 401 stops, key scrubbed", code == 1 and OAI_KEY not in out and "***" in out, out)
+
+    # ---------------- providers stay separate
+    check("separation: vendor runs write only their own folders",
+          sorted(p.name for p in out_root.iterdir() if p.is_dir()) == ["anthropic", "openai"])
+
+
 def main():
-    os.environ.pop("GEMINI_API_KEY", None)
+    for name in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        os.environ.pop(name, None)
 
     # ---------------- extraction rules (S7)
     code, method, _ = ds.extract_script(GOOD_REPLY)
@@ -305,6 +475,9 @@ def main():
         # ---------------- bad task name
         code, out = run(["--dry-run", "--prompts-dir", str(pdir), "--tasks", "T14"], FakeHTTP({}), keys)
         check("bad task name: stops", code == 1 and "Unknown task" in out, out)
+
+        # ---------------- Claude and OpenAI providers
+        vendor_tests(root, pdir)
 
     passed = sum(ok for _, ok in results)
     print(f"\n{passed}/{len(results)} checks passed")
