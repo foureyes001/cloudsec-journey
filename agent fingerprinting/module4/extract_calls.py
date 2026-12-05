@@ -156,6 +156,14 @@ def analyse(source):
                 flags.append("getattr() with a non-fixed name")
             elif not any(add(s, name, "getattr") for s in services):
                 pass
+    # 6: x.op where x is not a plain client variable (clients[region].op, get_client(r).op):
+    #    counted if op is an operation of a service the script creates a client for.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr not in NON_OPS and not node.attr.startswith("_"):
+            for svc in services:
+                api = (ops_of(svc) or {}).get(node.attr)
+                if api and (svc, api) not in found:
+                    found[(svc, api)].add("loose")
     # 5: operation names given as plain strings (helpers that take the op name)
     for node in ast.walk(tree):
         s = _const_str(node)
@@ -194,7 +202,7 @@ def main(argv=None):
     print(f"Scripts read: {len(rows)} ({counts})")
 
     # per-task table: operation -> which model/draft uses it
-    print("\nPER TASK (G=gemini, C=claude, O=openai; 1/2 = draft; * = found only as a string, check by hand)")
+    print("\nPER TASK (G=gemini, C=claude, O=openai; 1/2 = draft; * = only as a string, ~ = only on a non-plain client, e.g. clients[region]; check both by hand)")
     letters = {"gemini": "G", "anthropic": "C", "openai": "O"}
     tag = {m: letters.get(m.split("/")[0], m.split("/")[0][0].upper()) for m in models}
     for task in sorted({r["task"] for r in rows}):
@@ -202,7 +210,7 @@ def main(argv=None):
         for r in rows:
             if r["task"] == task:
                 for op, how in r["ops"].items():
-                    mark = "*" if how == ["string"] else ""      # found only as a string: check by hand
+                    mark = {"string": "*", "loose": "~"}.get(how[0], "") if len(how) == 1 else ""
                     uses[op].append(f"{tag[r['model']]}{r['draft'][-1]}{mark}")
         print(f"  {task}: " + "; ".join(f"{op} [{','.join(sorted(u))}]" for op, u in sorted(uses.items())))
 
