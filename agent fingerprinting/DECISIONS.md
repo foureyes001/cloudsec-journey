@@ -119,3 +119,10 @@ Solo · Aug 2026 → Jan/Feb 2027 · design decisions and open items.
 - If a pinned model is deprecated or replaced before collection ends: pause that model, re-draft its 26 scripts on the replacement, recheck the permission policy union, and disclose it. Sessions already collected stay as data, labelled by model.
 - Limitation to disclose: Google says Stable models usually do not change, but a silent update behind the same name cannot be detected from the API.
 - Pinned together with the model: thinking level medium, no system prompt, no tools, no web search.
+
+2026-12-07: Role policy v1 applied; whole-account freeze (N4)
+- Role policy: customer-managed policy ops-audit-access from ops_audit_policy_v1.json (40 allowed actions; 9 deny statements = 8 planted denials + 1 for the 3 shortcuts). Pilot inline policy removed. OPEN-7 ruled option (c): actors cannot read the policy contents.
+- Checks on 7 Dec: policy_check.py 82/82; build.py --verify-only all PASS; answer keys regenerated (stamp 20261207T161540Z), spec cross-check all match; all listing orders unchanged since 16 Oct (GA-B9 closed).
+- Frozen until collection ends: spec v0.3, account contents (us-west-2 and IAM), role policy v1, drafting prompts v1.1, the 78 drafts, answer keys 20261207T161540Z.
+- Rule: no changes by hand in us-west-2, and no new buckets, roles or users anywhere in the account (ListBuckets and ListRoles are global). If a change is ever needed: record why here, apply it by script, re-run build.py --verify-only, answer_keys.py and policy_check.py, and record the new stamps. Sessions from before the change keep the earlier label.
+- Not study data: Module 3 pilot, OPEN-14 test, policy-check sessions (listed in check_sessions.csv, private).
