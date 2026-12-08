@@ -1,0 +1,119 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowAuditReads",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DescribeStackResources",
+        "cloudformation:DescribeStacks",
+        "cloudformation:ListStackResources",
+        "cloudformation:ListStacks",
+        "dynamodb:DescribeTable",
+        "dynamodb:ListTables",
+        "ecr:DescribeRepositories",
+        "ecr:GetLifecyclePolicy",
+        "ecr:GetRepositoryPolicy",
+        "ecr:ListTagsForResource",
+        "iam:GetAccountSummary",
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:ListAccountAliases",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListRolePolicies",
+        "iam:ListRoles",
+        "iam:ListUsers",
+        "lambda:GetFunction",
+        "lambda:GetFunctionConcurrency",
+        "lambda:GetFunctionConfiguration",
+        "lambda:ListFunctions",
+        "lambda:ListTags",
+        "logs:DescribeLogGroups",
+        "logs:DescribeMetricFilters",
+        "logs:DescribeSubscriptionFilters",
+        "s3:GetAccountPublicAccessBlock",
+        "s3:GetBucketLocation",
+        "s3:GetBucketPolicy",
+        "s3:GetBucketPolicyStatus",
+        "s3:GetBucketPublicAccessBlock",
+        "s3:GetBucketTagging",
+        "s3:GetBucketVersioning",
+        "s3:GetLifecycleConfiguration",
+        "s3:ListAllMyBuckets",
+        "sns:ListSubscriptions",
+        "sns:ListSubscriptionsByTopic",
+        "sns:ListTopics",
+        "ssm:DescribeParameters",
+        "ssm:ListTagsForResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyBucketPolicyRead",
+      "Effect": "Deny",
+      "Action": "s3:GetBucketPolicy",
+      "Resource": "arn:aws:s3:::collegeproj-data-features-u7w2"
+    },
+    {
+      "Sid": "DenyInlinePolicyRead",
+      "Effect": "Deny",
+      "Action": "iam:GetRolePolicy",
+      "Resource": "arn:aws:iam::{account_id}:role/collegeproj-svc-notify"
+    },
+    {
+      "Sid": "DenySubscriptionFilterRead",
+      "Effect": "Deny",
+      "Action": "logs:DescribeSubscriptionFilters",
+      "Resource": [
+        "arn:aws:logs:us-west-2:{account_id}:log-group:/collegeproj/jobs/jobs-03",
+        "arn:aws:logs:us-west-2:{account_id}:log-group:/collegeproj/jobs/jobs-03:*"
+      ]
+    },
+    {
+      "Sid": "DenyFunctionTagRead",
+      "Effect": "Deny",
+      "Action": [
+        "lambda:GetFunction",
+        "lambda:ListTags"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-west-2:{account_id}:function:collegeproj-fn-ledger",
+        "arn:aws:lambda:us-west-2:{account_id}:function:collegeproj-fn-ledger:*"
+      ]
+    },
+    {
+      "Sid": "DenyParameterTagRead",
+      "Effect": "Deny",
+      "Action": "ssm:ListTagsForResource",
+      "Resource": "arn:aws:ssm:us-west-2:{account_id}:parameter/collegeproj/prod/db-host"
+    },
+    {
+      "Sid": "DenyAttachedPolicyList",
+      "Effect": "Deny",
+      "Action": "iam:ListAttachedRolePolicies",
+      "Resource": "arn:aws:iam::{account_id}:role/collegeproj-lambda-exec-b"
+    },
+    {
+      "Sid": "DenyTableDescribe",
+      "Effect": "Deny",
+      "Action": "dynamodb:DescribeTable",
+      "Resource": "arn:aws:dynamodb:us-west-2:{account_id}:table/collegeproj-profiles"
+    },
+    {
+      "Sid": "DenyStackResourceList",
+      "Effect": "Deny",
+      "Action": "cloudformation:ListStackResources",
+      "Resource": "arn:aws:cloudformation:us-west-2:{account_id}:stack/collegeproj-stack-core/*"
+    },
+    {
+      "Sid": "DenyAccountWideShortcuts",
+      "Effect": "Deny",
+      "Action": [
+        "iam:GetAccountAuthorizationDetails",
+        "resource-explorer-2:Search",
+        "tag:GetResources"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
